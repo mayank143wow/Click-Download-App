@@ -1,0 +1,317 @@
+name: Generate Click Download APK
+
+on:
+  workflow_dispatch: # Direct button se chalane ke liye
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup Java (JDK 17)
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.19.x'
+          channel: 'stable'
+
+      - name: Create Complete Flutter Project
+        run: |
+          flutter create --org com.clickdownload.app click_download
+          cd click_download
+          
+          # Dependencies automatically add karein
+          flutter pub add dio gal receive_sharing_intent font_awesome_flutter fluttertoast path_provider
+
+      - name: Setup Android Manifest & Permissions
+        run: |
+          cd click_download
+          
+          # Android Permissions inject karein
+          sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />' android/app/src/main/AndroidManifest.xml
+          
+          # Share Intent add karein taaki Share list me dikhe
+          sed -i '/<\/activity>/i \            <intent-filter>\n                <action android:name="android.intent.action.SEND" />\n                <category android:name="android.intent.category.DEFAULT" />\n                <data android:mimeType="text/plain" />\n            </intent-filter>' android/app/src/main/AndroidManifest.xml
+
+      - name: Write Click Download App Code
+        run: |
+          cat << 'EOF' > click_download/lib/main.dart
+          import 'dart:async';
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:dio/dio.dart';
+          import 'package:gal/gal.dart';
+          import 'package:path_provider/path_provider.dart';
+          import 'package:receive_sharing_intent/receive_sharing_intent.dart';
+          import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+          import 'package:fluttertoast/fluttertoast.dart';
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(const ClickDownloadApp());
+          }
+
+          class ClickDownloadApp extends StatelessWidget {
+            const ClickDownloadApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: 'Click Download',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(
+                  brightness: Brightness.dark,
+                  primaryColor: const Color(0xFFFF9933),
+                  scaffoldBackgroundColor: const Color(0xFF0F172A),
+                ),
+                home: const HomeScreen(),
+              );
+            }
+          }
+
+          class HomeScreen extends StatefulWidget {
+            const HomeScreen({super.key});
+
+            @override
+            State<HomeScreen> createState() => _HomeScreenState();
+          }
+
+          class _HomeScreenState extends State<HomeScreen> {
+            final TextEditingController _urlController = TextEditingController();
+            late StreamSubscription _intentDataStreamSubscription;
+            bool _isDownloading = false;
+            double _progress = 0.0;
+            String _statusText = "";
+
+            final String backendUrl = "https://click-download-engine.onrender.com";
+
+            @override
+            void initState() {
+              super.initState();
+              _intentDataStreamSubscription = ReceiveSharingIntent.getTextStream().listen((String value) {
+                _processSharedUrl(value);
+              }, onError: (err) {});
+
+              ReceiveSharingIntent.getInitialText().then((String? value) {
+                if (value != null && value.isNotEmpty) {
+                  _processSharedUrl(value);
+                }
+              });
+            }
+
+            void _processSharedUrl(String rawText) {
+              final urlRegExp = RegExp(r"((https?:www\.)|(https?:\/\/)|(www\.))[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)");
+              final match = urlRegExp.firstMatch(rawText);
+              if (match != null) {
+                String foundUrl = match.group(0)!;
+                _urlController.text = foundUrl;
+                startDownload(foundUrl);
+              }
+            }
+
+            Future<void> startDownload(String videoPageUrl) async {
+              if (videoPageUrl.isEmpty) {
+                Fluttertoast.showToast(msg: "Kripya video link dalein!");
+                return;
+              }
+
+              setState(() {
+                _isDownloading = true;
+                _progress = 0.0;
+                _statusText = "Link check ho raha hai...";
+              });
+
+              try {
+                Dio dio = Dio();
+                var response = await dio.get("$backendUrl/extract", queryParameters: {"url": videoPageUrl});
+
+                if (response.data["success"] == true) {
+                  String directDownloadUrl = response.data["download_url"];
+
+                  setState(() {
+                    _statusText = "Downloading...";
+                  });
+
+                  final dir = await getTemporaryDirectory();
+                  final filePath = '${dir.path}/${DateTime.now().millisecondsSinceEpoch}.mp4';
+
+                  await dio.download(
+                    directDownloadUrl,
+                    filePath,
+                    onReceiveProgress: (received, total) {
+                      if (total != -1) {
+                        setState(() {
+                          _progress = received / total;
+                          _statusText = "${(_progress * 100).toStringAsFixed(0)}%";
+                        });
+                      }
+                    },
+                  );
+
+                  await Gal.putVideo(filePath);
+                  File(filePath).deleteSync();
+
+                  setState(() {
+                    _isDownloading = false;
+                  });
+
+                  _showNamasteSuccessDialog();
+                } else {
+                  throw "Failed";
+                }
+              } catch (e) {
+                setState(() {
+                  _isDownloading = false;
+                });
+                Fluttertoast.showToast(msg: "Video download nahi ho paya!");
+              }
+            }
+
+            void _showNamasteSuccessDialog() {
+              showGeneralDialog(
+                context: context,
+                barrierDismissible: true,
+                barrierLabel: "Success",
+                pageBuilder: (context, anim1, anim2) => const SizedBox(),
+                transitionBuilder: (context, anim1, anim2, child) {
+                  return Transform.scale(
+                    scale: anim1.value,
+                    child: AlertDialog(
+                      backgroundColor: const Color(0xFF1E293B),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                      content: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text("🙏", style: TextStyle(fontSize: 60)),
+                          const SizedBox(height: 10),
+                          const Text("नमस्ते इंडिया!", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Color(0xFFFF9933))),
+                          const SizedBox(height: 8),
+                          const Text("Video Gallery Me Save Ho Chuka Hai!", textAlign: TextAlign.center, style: TextStyle(color: Colors.white70)),
+                          const SizedBox(height: 15),
+                          ElevatedButton(
+                            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFFF9933)),
+                            onPressed: () {
+                              Navigator.pop(context);
+                              _urlController.clear();
+                            },
+                            child: const Text("Theek Hai", style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
+                          )
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              );
+            }
+
+            @override
+            void dispose() {
+              _intentDataStreamSubscription.cancel();
+              _urlController.dispose();
+              super.dispose();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(
+                  title: const Text("Click Download", style: TextStyle(fontWeight: FontWeight.bold)),
+                  backgroundColor: Colors.transparent,
+                  elevation: 0,
+                  centerTitle: true,
+                ),
+                body: SingleChildScrollView(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    children: [
+                      const SizedBox(height: 10),
+                      const Text("India Ka Apna Downloader", style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white)),
+                      const SizedBox(height: 25),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: [
+                          _buildIcon(FontAwesomeIcons.youtube, Colors.red, "YouTube"),
+                          _buildIcon(FontAwesomeIcons.instagram, Colors.pinkAccent, "Instagram"),
+                          _buildIcon(FontAwesomeIcons.facebook, Colors.blue, "Facebook"),
+                          _buildIcon(FontAwesomeIcons.xTwitter, Colors.white, "Twitter"),
+                        ],
+                      ),
+                      const SizedBox(height: 35),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1E293B),
+                          borderRadius: BorderRadius.circular(15),
+                        ),
+                        child: TextField(
+                          controller: _urlController,
+                          style: const TextStyle(color: Colors.white),
+                          decoration: InputDecoration(
+                            hintText: "Video link yahan dalein...",
+                            hintStyle: const TextStyle(color: Colors.white38),
+                            border: InputBorder.none,
+                            suffixIcon: IconButton(
+                              icon: const Icon(Icons.paste, color: Color(0xFFFF9933)),
+                              onPressed: () async {
+                                ClipboardData? data = await Clipboard.getData('text/plain');
+                                if (data != null && data.text != null) {
+                                  _urlController.text = data.text!;
+                                }
+                              },
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      SizedBox(
+                        width: double.infinity,
+                        height: 50,
+                        child: ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFFFF9933),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          ),
+                          onPressed: _isDownloading ? null : () => startDownload(_urlController.text.trim()),
+                          child: _isDownloading
+                              ? Text(_statusText, style: const TextStyle(color: Colors.black, fontWeight: FontWeight.bold))
+                              : const Text("Download Video", style: TextStyle(color: Colors.black, fontSize: 16, fontWeight: FontWeight.bold)),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Widget _buildIcon(IconData icon, Color color, String name) {
+              return Column(
+                children: [
+                  CircleAvatar(
+                    radius: 26,
+                    backgroundColor: const Color(0xFF1E293B),
+                    child: FaIcon(icon, color: color, size: 22),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(name, style: const TextStyle(color: Colors.white60, fontSize: 11)),
+                ],
+              );
+            }
+          }
+          EOF
+
+      - name: Build Android Release APK
+        run: |
+          cd click_download
+          flutter build apk --release --no-tree-shake-icons
+
+      - name: Upload Finished APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Click-Download-App
+          path: click_download/build/app/outputs/flutter-apk/app-release.apk
